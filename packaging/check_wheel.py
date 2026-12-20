@@ -114,6 +114,61 @@ def check_cuda_ffmpeg(worker: Path, provenance: dict, notices: str, linux: dict)
             raise ValueError(f"CUDA wheel's MP4 worker does not link lib{name}")
 
 
+def check_cuda_architectures(native: Path, provenance: dict, tag: str, linux: dict) -> None:
+    """Every bundled CUDA fatbin must carry the architectures declared in provenance.
+
+    Portable manylinux wheels must declare an explicit architecture list with a +PTX
+    fallback (not ``native``), so a wheel built on one GPU still runs across supported
+    architectures instead of shipping single-SM cubins.
+    """
+    if provenance.get("backend") != "cuda":
+        return
+    spec = provenance.get("cuda_architectures")
+    portable = "manylinux" in tag
+    if portable:
+        if not isinstance(spec, str) or not spec.strip() or spec.strip() == "native":
+            raise ValueError(
+                f"Portable CUDA wheels require explicit cuda_architectures, not {spec!r}"
+            )
+        expected_cubins, expected_ptx = linux["parse_cuda_architectures"](spec)
+        if not expected_ptx:
+            raise ValueError(
+                f"Portable CUDA wheels require a +PTX fallback in cuda_architectures: {spec!r}"
+            )
+    elif spec is None or (isinstance(spec, str) and spec.strip() == "native"):
+        expected_cubins = expected_ptx = None
+    else:
+        expected_cubins, expected_ptx = linux["parse_cuda_architectures"](spec)
+
+    binaries = sorted(
+        [native / "muse_glimmer_batching_worker", *native.glob("*.so*")],
+        key=lambda path: path.name,
+    )
+    for binary in binaries:
+        if not binary.is_file():
+            continue
+        fatbins = linux["cuda_fatbins"](binary)
+        if re.fullmatch(r"libaoti_cuda_shims(?:-[^.]+)?\.so(?:\.\d+)*", binary.name) and not fatbins:
+            raise ValueError(f"CUDA library contains no device code: {binary.name}")
+        for index, (cubins, ptxs) in enumerate(fatbins, 1):
+            if expected_cubins is None:
+                if not cubins and not ptxs:
+                    raise ValueError(f"CUDA fatbin #{index} in {binary.name} contains no device code")
+                continue
+            missing_cubins = sorted(expected_cubins - cubins)
+            missing_ptx = sorted(expected_ptx - ptxs)
+            if missing_cubins or missing_ptx:
+                problems = []
+                if missing_cubins:
+                    problems.append("missing cubins: " + ", ".join(f"sm_{a}" for a in missing_cubins))
+                if missing_ptx:
+                    problems.append("missing PTX: " + ", ".join(f"compute_{a}" for a in missing_ptx))
+                raise ValueError(
+                    f"{binary.name} fatbin #{index} does not match cuda_architectures ({spec}): "
+                    + "; ".join(problems)
+                )
+
+
 def check_notices(notices: str, provenance: dict) -> None:
     """A ROCm wheel's notices cover exactly the third-party code its worker and modules contain."""
     if provenance.get("backend") != "rocm":
@@ -200,6 +255,7 @@ def check_wheel(wheel: Path) -> None:
             notices = (native / "THIRD_PARTY_NOTICES").read_text()
             check_notices(notices, provenance)
             check_cuda_ffmpeg(native / "muse_glimmer_batching_worker", provenance, notices, linux_build)
+            check_cuda_architectures(native, provenance, tag, linux_build)
         else:
             architecture = subprocess.check_output(
                 ["lipo", "-archs", str(worker)], text=True

@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,100 @@ ROCM_RUNTIME_LIBRARIES = {
 ROCM_SONAMES = {"6": "6", "7": "7", "10": "7"}
 CXX_RUNTIME_LIBRARIES = {"libstdc++.so.6", "libgcc_s.so.1"}
 CXX_RUNTIME_VERSION = "GLIBCXX_3.4.30"
+CUDA_FATBIN_SECTIONS = frozenset({".nv_fatbin", "__nv_relfatbin"})
+CUDA_FATBIN_MAGIC = 0xBA55ED50
+CUDA_FATBIN_KIND_PTX = 1
+CUDA_FATBIN_KIND_ELF = 2
+
+
+def parse_cuda_architectures(spec: str) -> tuple[frozenset[int], frozenset[int]]:
+    """Parse a TORCH_CUDA_ARCH_LIST string into required cubin and PTX SM numbers."""
+    if not isinstance(spec, str):
+        raise ValueError(f"Invalid CUDA architecture list: {spec!r}")
+    tokens = [token for token in re.split(r"[\s;]+", spec.strip()) if token]
+    if not tokens:
+        raise ValueError(f"Invalid CUDA architecture list: {spec!r}")
+    cubins: set[int] = set()
+    ptxs: set[int] = set()
+    for token in tokens:
+        match = re.fullmatch(r"(\d+)\.(\d)(?:[af])?(\+PTX)?", token)
+        if not match:
+            raise ValueError(f"Invalid CUDA architecture entry {token!r} in {spec!r}")
+        arch = int(match[1]) * 10 + int(match[2])
+        cubins.add(arch)
+        if match[3]:
+            ptxs.add(arch)
+    return frozenset(cubins), frozenset(ptxs)
+
+
+def cuda_fatbins(binary: Path) -> list[tuple[frozenset[int], frozenset[int]]]:
+    """Return (cubin_archs, ptx_archs) for each CUDA fatbin container in an x86_64 ELF."""
+    data = binary.read_bytes()
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+        return []
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if e_shoff == 0 or e_shentsize < 64:
+        return []
+    if e_shoff + e_shentsize > len(data):
+        raise ValueError(f"Truncated ELF section table: {binary}")
+    if e_shnum == 0:
+        e_shnum = struct.unpack_from("<Q", data, e_shoff + 32)[0]
+    if e_shstrndx == 0xFFFF:
+        e_shstrndx = struct.unpack_from("<I", data, e_shoff + 44)[0]
+    if e_shnum == 0 or e_shoff + e_shnum * e_shentsize > len(data) or e_shstrndx >= e_shnum:
+        raise ValueError(f"Invalid ELF section header table: {binary}")
+
+    shstr_ent = e_shoff + e_shstrndx * e_shentsize
+    shstr_off, shstr_size = struct.unpack_from("<QQ", data, shstr_ent + 24)
+    if shstr_off + shstr_size > len(data):
+        raise ValueError(f"Truncated ELF section string table: {binary}")
+    shstr = data[shstr_off : shstr_off + shstr_size]
+
+    containers: list[tuple[frozenset[int], frozenset[int]]] = []
+    for index in range(e_shnum):
+        ent = e_shoff + index * e_shentsize
+        sh_name, sh_type, _, _, sh_off, sh_size = struct.unpack_from("<IIQQQQ", data, ent)
+        if sh_type == 8 or sh_name >= len(shstr):
+            continue
+        nul = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name : len(shstr) if nul < 0 else nul].decode("ascii", "replace")
+        if name not in CUDA_FATBIN_SECTIONS:
+            continue
+        if sh_off + sh_size > len(data):
+            raise ValueError(f"Truncated {name} section in {binary}")
+        pos, end = sh_off, sh_off + sh_size
+        while pos < end:
+            while pos + 4 <= end and struct.unpack_from("<I", data, pos)[0] == 0:
+                pos += 4
+            if pos == end:
+                break
+            if pos + 16 > end:
+                if not any(data[pos:end]):
+                    break
+                raise ValueError(f"Truncated CUDA fatbin container in {binary}")
+            magic, version, header_size, payload_size = struct.unpack_from("<IHHQ", data, pos)
+            if magic != CUDA_FATBIN_MAGIC or version != 1 or header_size < 16 or pos + header_size + payload_size > end:
+                raise ValueError(f"Unsupported CUDA fatbin container in {binary}")
+            mpos = pos + header_size
+            mend = mpos + payload_size
+            cubins: set[int] = set()
+            ptxs: set[int] = set()
+            while mpos < mend:
+                if mpos + 32 > mend:
+                    raise ValueError(f"Truncated CUDA fatbin member in {binary}")
+                kind, _, m_header_size, padded_size = struct.unpack_from("<HHIQ", data, mpos)
+                if m_header_size < 32 or mpos + m_header_size + padded_size > mend:
+                    raise ValueError(f"Invalid CUDA fatbin member header in {binary}")
+                arch = struct.unpack_from("<I", data, mpos + 28)[0]
+                if kind == CUDA_FATBIN_KIND_ELF:
+                    cubins.add(arch)
+                elif kind == CUDA_FATBIN_KIND_PTX:
+                    ptxs.add(arch)
+                mpos += m_header_size + padded_size
+            containers.append((frozenset(cubins), frozenset(ptxs)))
+            pos = mend
+    return containers
 
 
 def readelf(*args: str) -> str:
