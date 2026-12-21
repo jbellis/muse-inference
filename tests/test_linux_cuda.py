@@ -464,40 +464,13 @@ def test_the_installed_rocm_worker_reports_a_cpu_without_rocm(tmp_path, monkeypa
             exec(check, {"workers": {worker.name}})
 
 
-def _fatbin_bytes(containers):
-    """Build a valid NVIDIA fatbin v1 byte stream from [(cubin_archs, ptx_archs), ...]."""
-    import struct
-
-    out = bytearray()
-    for cubins, ptxs in containers:
-        members = bytearray()
-        for kind, archs in ((2, cubins), (1, ptxs)):
-            for arch in archs:
-                header = bytearray(64)
-                struct.pack_into("<HHIQ", header, 0, kind, 257, 64, 8)
-                struct.pack_into("<I", header, 28, arch)
-                members.extend(header)
-                members.extend(b"\x00" * 8)
-        out.extend(struct.pack("<IHHQ", 0xBA55ED50, 1, 16, len(members)))
-        out.extend(members)
-        out.extend(b"\x00" * 8)  # 8-byte linker alignment padding between containers
-    return bytes(out)
-
-
-def _fatbin_asm(path: Path, payload: bytes) -> Path:
-    lines = ['.section .nv_fatbin,"a",@progbits', ".p2align 3"]
-    for offset in range(0, len(payload), 16):
-        chunk = ", ".join(str(b) for b in payload[offset : offset + 16])
-        lines.append(f".byte {chunk}")
-    lines.append('.section .note.GNU-stack,"",@progbits')
-    path.write_text("\n".join(lines) + "\n")
-    return path
-
-
 @pytest.mark.parametrize(("spec", "expected"), [
-    ("8.0 8.6 8.9 9.0 10.0 12.0+PTX", (frozenset({80, 86, 89, 90, 100, 120}), frozenset({120}))),
-    ("8.0;9.0a;12.0a+PTX", (frozenset({80, 90, 120}), frozenset({120}))),
-    ("8.0+PTX", (frozenset({80}), frozenset({80}))),
+    (
+        "8.0 8.6 8.9 9.0 10.0 12.0+PTX",
+        (frozenset({"sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120"}), frozenset({"sm_120"})),
+    ),
+    ("8.0;9.0a;12.0a+PTX", (frozenset({"sm_80", "sm_90a", "sm_120a"}), frozenset({"sm_120a"}))),
+    ("8.0+PTX", (frozenset({"sm_80"}), frozenset({"sm_80"}))),
 ])
 def test_parse_cuda_architectures_valid(spec, expected):
     parse = runpy.run_path(str(ROOT / "packaging/linux.py"))["parse_cuda_architectures"]
@@ -511,88 +484,149 @@ def test_parse_cuda_architectures_rejects_invalid(spec):
         parse(spec)
 
 
+def test_find_cuobjdump_prefers_cuda_home(tmp_path, monkeypatch):
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    toolkit = tmp_path / "cuda-13.2"
+    tool = toolkit / "bin/cuobjdump"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("CUDA_HOME", str(toolkit))
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+    assert linux["find_cuobjdump"]() == str(tool)
+
+
+def test_cuda_device_code_parses_cuobjdump_output(monkeypatch):
+    calls = []
+    sample = "\n".join([
+        "ELF file    1: libaoti_cuda_shims.1.sm_80.cubin",
+        "ELF file    2: libaoti_cuda_shims.2.sm_90a.cubin",
+        "PTX file    1: libaoti_cuda_shims.1.sm_120a.ptx",
+        "ELF file    3: libaoti_cuda_shims.3.sm_120a.cubin",
+        "cuobjdump info    : trailing info line",
+    ])
+
+    def fake_output(argv, **kwargs):
+        calls.append((argv, kwargs.get("env", {}).get("LC_ALL")))
+        return sample
+
+    monkeypatch.setattr(subprocess, "check_output", fake_output)
+    linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    monkeypatch.setitem(linux["cuda_device_code"].__globals__, "find_cuobjdump", lambda: "/cuda/bin/cuobjdump")
+    cubins, ptxs = linux["cuda_device_code"](Path("libaoti_cuda_shims.so"))
+    assert cubins == {"sm_80": 1, "sm_90a": 1, "sm_120a": 1}
+    assert ptxs == {"sm_120a": 1}
+    assert calls == [(["/cuda/bin/cuobjdump", "--all-fatbin", "--list-elf", "--list-ptx", "libaoti_cuda_shims.so"], "C")]
+
+
+def _fake_cuobjdump_output(containers):
+    lines = []
+    elf_idx = 0
+    ptx_idx = 0
+    for cubins, ptxs in containers:
+        for arch in cubins:
+            elf_idx += 1
+            lines.append(f"ELF file {elf_idx:4d}: libaoti_cuda_shims.{elf_idx}.{arch}.cubin")
+        for arch in ptxs:
+            ptx_idx += 1
+            lines.append(f"PTX file {ptx_idx:4d}: libaoti_cuda_shims.{ptx_idx}.{arch}.ptx")
+    if not lines:
+        lines.append("cuobjdump info    : File does not contain device code")
+    return "\n".join(lines) + "\n"
+
+
 @pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
-def test_cuda_wheel_check_verifies_provenance_and_fatbin_architectures(tmp_path):
+def test_cuda_wheel_check_verifies_provenance_and_cuobjdump_architectures(tmp_path, monkeypatch):
     for tool in ("gcc", "readelf", "ldd"):
         if not shutil.which(tool):
             pytest.skip(f"{tool} required for native packaging test")
+    toolkit = tmp_path / "cuda"
+    cuobjdump = toolkit / "bin/cuobjdump"
+    cuobjdump.parent.mkdir(parents=True)
+    output_file = tmp_path / "cuobjdump.out"
+    cuobjdump.write_text(f"#!/bin/sh\ncat '{output_file}'\n")
+    cuobjdump.chmod(0o755)
+    monkeypatch.setenv("CUDA_HOME", str(toolkit))
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+
     check = runpy.run_path(str(ROOT / "packaging/check_wheel.py"))["check_wheel"]
     full_spec = "8.0 8.6 8.9 9.0 10.0 12.0+PTX"
-    all_cubins = (80, 86, 89, 90, 100, 120)
-
-    def shim_args(name: str, payload: bytes | None) -> dict[str, list[str]]:
-        args = ["-Wl,-rpath,$ORIGIN"]
-        if payload is not None:
-            args.append(str(_fatbin_asm(tmp_path / f"{name}.S", payload)))
-        return {"libaoti_cuda_shims.so": args}
+    all_cubins = ("sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120")
+    shims = {"libaoti_cuda_shims.so": ["-Wl,-rpath,$ORIGIN"]}
 
     # Complete portable manylinux wheel passes.
+    output_file.write_text(_fake_cuobjdump_output([(all_cubins, ("sm_120",)), (all_cubins, ("sm_120",))]))
     (tmp_path / "good").mkdir()
     check(fixture_wheel(
         tmp_path / "good",
         {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": full_spec},
-        libraries=shim_args("good", _fatbin_bytes([(all_cubins, (120,)), (all_cubins, (120,))])),
+        libraries=shims,
     ))
 
     # Portable manylinux wheel built with native or missing cuda_architectures is rejected.
+    output_file.write_text(_fake_cuobjdump_output([(("sm_80",), ())]))
     for case, archs in (("native", "native"), ("missing", None)):
         (tmp_path / case).mkdir()
         prov = {"backend": "cuda", "cuda_version": "13.2"}
         if archs is not None:
             prov["cuda_architectures"] = archs
         with pytest.raises(ValueError, match="Portable CUDA wheels require explicit cuda_architectures"):
-            check(fixture_wheel(tmp_path / case, prov, libraries=shim_args(case, _fatbin_bytes([((80,), ())]))))
+            check(fixture_wheel(tmp_path / case, prov, libraries=shims))
 
     # Portable manylinux wheel without a +PTX fallback is rejected.
+    output_file.write_text(_fake_cuobjdump_output([(("sm_80", "sm_86"), ())]))
     (tmp_path / "no-ptx-spec").mkdir()
     with pytest.raises(ValueError, match=r"require a \+PTX fallback"):
         check(fixture_wheel(
             tmp_path / "no-ptx-spec",
             {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": "8.0 8.6"},
-            libraries=shim_args("no-ptx-spec", _fatbin_bytes([((80, 86), ())])),
+            libraries=shims,
         ))
 
     # Provenance claims full arch list, but libaoti_cuda_shims.so has only sm_80 cubins and no PTX.
+    output_file.write_text(_fake_cuobjdump_output([(("sm_80",), ()), (("sm_80",), ())]))
     (tmp_path / "sm80-only").mkdir()
-    with pytest.raises(ValueError, match="missing cubins: sm_86, sm_89, sm_90, sm_100, sm_120; missing PTX: compute_120"):
+    with pytest.raises(
+        ValueError,
+        match="missing cubins: sm_86, sm_89, sm_90, sm_100, sm_120; missing PTX: compute_120",
+    ):
         check(fixture_wheel(
             tmp_path / "sm80-only",
             {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": full_spec},
-            libraries=shim_args("sm80-only", _fatbin_bytes([((80,), ())])),
+            libraries=shims,
         ))
 
-    # Second fatbin container missing sm_120 and compute_120 PTX is caught per container.
+    # Partial translation-unit mismatch (2nd TU missing sm_120 cubin and PTX) is caught.
+    output_file.write_text(
+        _fake_cuobjdump_output([(all_cubins, ("sm_120",)), (("sm_80", "sm_86", "sm_89", "sm_90", "sm_100"), ())])
+    )
     (tmp_path / "partial-tu").mkdir()
-    with pytest.raises(ValueError, match=r"libaoti_cuda_shims\.so fatbin #2 .*missing cubins: sm_120; missing PTX: compute_120"):
+    with pytest.raises(
+        ValueError,
+        match=r"libaoti_cuda_shims\.so does not match .*missing cubins: sm_120; missing PTX: compute_120",
+    ):
         check(fixture_wheel(
             tmp_path / "partial-tu",
             {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": full_spec},
-            libraries=shim_args("partial-tu", _fatbin_bytes([(all_cubins, (120,)), ((80, 86, 89, 90, 100), ())])),
+            libraries=shims,
         ))
 
-    # Stripped libaoti_cuda_shims.so with no .nv_fatbin section fails.
+    # Stripped libaoti_cuda_shims.so with no device code fails.
+    output_file.write_text(_fake_cuobjdump_output([]))
     (tmp_path / "no-fatbin").mkdir()
     with pytest.raises(ValueError, match="contains no device code: libaoti_cuda_shims.so"):
         check(fixture_wheel(
             tmp_path / "no-fatbin",
             {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": full_spec},
-            libraries=shim_args("no-fatbin", None),
-        ))
-
-    # Malformed .nv_fatbin container header fails clearly.
-    (tmp_path / "bad-magic").mkdir()
-    with pytest.raises(ValueError, match="Unsupported CUDA fatbin container"):
-        check(fixture_wheel(
-            tmp_path / "bad-magic",
-            {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": full_spec},
-            libraries=shim_args("bad-magic", b"\xde\xad\xbe\xef" + b"\x00" * 16),
+            libraries=shims,
         ))
 
     # Local raw linux_x86_64 wheels built with native architectures stay allowed for source installs.
+    output_file.write_text(_fake_cuobjdump_output([(("sm_80",), ())]))
     (tmp_path / "local-native").mkdir()
     check(fixture_wheel(
         tmp_path / "local-native",
         {"backend": "cuda", "cuda_version": "13.2", "cuda_architectures": "native"},
         tag="py3-none-linux_x86_64",
-        libraries=shim_args("local-native", _fatbin_bytes([((80,), ())])),
+        libraries=shims,
     ))

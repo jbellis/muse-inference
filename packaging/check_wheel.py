@@ -114,8 +114,12 @@ def check_cuda_ffmpeg(worker: Path, provenance: dict, notices: str, linux: dict)
             raise ValueError(f"CUDA wheel's MP4 worker does not link lib{name}")
 
 
+def _sort_sm(archs: set[str] | frozenset[str]) -> list[str]:
+    return sorted(archs, key=lambda arch: (int(re.search(r"\d+", arch)[0]), arch))
+
+
 def check_cuda_architectures(native: Path, provenance: dict, tag: str, linux: dict) -> None:
-    """Every bundled CUDA fatbin must carry the architectures declared in provenance.
+    """Every bundled CUDA binary must carry the architectures declared in provenance.
 
     Portable manylinux wheels must declare an explicit architecture list with a +PTX
     fallback (not ``native``), so a wheel built on one GPU still runs across supported
@@ -147,26 +151,30 @@ def check_cuda_architectures(native: Path, provenance: dict, tag: str, linux: di
     for binary in binaries:
         if not binary.is_file():
             continue
-        fatbins = linux["cuda_fatbins"](binary)
-        if re.fullmatch(r"libaoti_cuda_shims(?:-[^.]+)?\.so(?:\.\d+)*", binary.name) and not fatbins:
+        is_shims = (
+            re.fullmatch(r"libaoti_cuda_shims(?:-[^.]+)?\.so(?:\.\d+)*", binary.name) is not None
+        )
+        if not is_shims and not linux["has_cuda_fatbin"](binary):
+            continue
+        cubins, ptxs = linux["cuda_device_code"](binary)
+        if not cubins and not ptxs:
             raise ValueError(f"CUDA library contains no device code: {binary.name}")
-        for index, (cubins, ptxs) in enumerate(fatbins, 1):
-            if expected_cubins is None:
-                if not cubins and not ptxs:
-                    raise ValueError(f"CUDA fatbin #{index} in {binary.name} contains no device code")
-                continue
-            missing_cubins = sorted(expected_cubins - cubins)
-            missing_ptx = sorted(expected_ptx - ptxs)
-            if missing_cubins or missing_ptx:
-                problems = []
-                if missing_cubins:
-                    problems.append("missing cubins: " + ", ".join(f"sm_{a}" for a in missing_cubins))
-                if missing_ptx:
-                    problems.append("missing PTX: " + ", ".join(f"compute_{a}" for a in missing_ptx))
-                raise ValueError(
-                    f"{binary.name} fatbin #{index} does not match cuda_architectures ({spec}): "
-                    + "; ".join(problems)
+        if expected_cubins is None:
+            continue
+        units = max((*cubins.values(), *ptxs.values()))
+        missing_cubins = _sort_sm({a for a in expected_cubins if cubins.get(a, 0) < units})
+        missing_ptx = _sort_sm({a for a in expected_ptx if ptxs.get(a, 0) < units})
+        if missing_cubins or missing_ptx:
+            problems = []
+            if missing_cubins:
+                problems.append("missing cubins: " + ", ".join(missing_cubins))
+            if missing_ptx:
+                problems.append(
+                    "missing PTX: " + ", ".join(a.replace("sm_", "compute_", 1) for a in missing_ptx)
                 )
+            raise ValueError(
+                f"{binary.name} does not match cuda_architectures ({spec}): " + "; ".join(problems)
+            )
 
 
 def check_notices(notices: str, provenance: dict) -> None:
